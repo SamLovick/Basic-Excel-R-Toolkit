@@ -49,6 +49,63 @@ If you run an R with no module -- a future series, say -- BERT falls back to
 another module, which still loads and still provides references and the
 helpers; only drawing is lost, and the console says so at startup.
 
+## 2.4.3-r21
+
+### The rest of the garbage collector fault
+
+r20 fixed five places where the controller built R objects without
+protecting them from the garbage collector. This release is what came out
+of auditing the whole controller the same way, and it is the more
+important half: r20's omissions bit mainly at startup, while these are on
+the paths you use all day.
+
+Three further shapes of the same mistake:
+
+**Results of an eval, read without protecting them.** `R_tryEval` hands
+back an unprotected object, and reading it allocates -- every string it
+carries is translated to UTF-8 on the way out. A collection part-way
+through the read frees the list being walked, and the controller then
+walks freed memory. This one did not produce a polite error: it took
+`ControlR.exe` down with an access violation inside `R.dll`, which looks
+from Excel like R simply going away. It was on the functions-directory
+load, and on any console command that returns a value.
+
+**Calls built from an allocating argument.** Ten places built a call the
+same way:
+
+    R_tryEval(Rf_lang3(Rf_install("do.call"), UTF8String(name), args), ...)
+
+The name string is created first and is unprotected at the moment
+`Rf_lang3` allocates the call itself. A collection there leaves the call
+pointing at freed memory, and R evaluates whatever is now in it. The
+symptom is an error naming a call nobody wrote:
+
+    Error in pairlist(do.call = do.call) : argument "args" is missing, with no default
+
+Every cell function call goes through this construction, as does every
+call into Excel's object model. Rather than scatter `PROTECT` over ten
+sites, the allocation now happens inside two helpers that take the name
+as a string, so a caller cannot hand them something unprotected by
+accident.
+
+**Excel references.** The `xlReference` object -- what your R function
+receives when it takes a cell or range -- was held across five slot
+assignments, each of which allocates, with the slot name and the value
+themselves built as unprotected arguments. Protected now, through a
+helper that protects the value before anything else can run.
+
+Checked under `gctorture`, which forces a collection at every allocation,
+so a fault that is otherwise a matter of luck becomes certain. The
+workbook used for it is a dependency chain, each formula feeding the next,
+which matters more than it sounds: the previous harness had the graphics
+case independent of the others, so Excel calculated it before torture was
+switched on and that path was never actually tested. Under the chain
+everything completes -- the object model arrives with 284 members, a
+function taking a cell reference returns the right address, a plot is
+drawn on the sheet, and long string results come back whole.
+
+Verified in Excel on R 4.6.1.
+
 ## 2.4.3-r20
 
 ### R objects were built without protecting them from the garbage collector
