@@ -104,7 +104,10 @@ everything completes -- the object model arrives with 284 members, a
 function taking a cell reference returns the right address, a plot is
 drawn on the sheet, and long string results come back whole.
 
-Verified in Excel on R 4.6.1.
+Verified in Excel on R 4.6.1, under gctorture on the development machine
+and then as an ordinary install on both machines here -- the second has no
+development tools on it. The torture run proves the fix; the plain installs
+prove the release that carries it.
 
 ## 2.4.3-r20
 
