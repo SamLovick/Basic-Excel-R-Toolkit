@@ -49,6 +49,43 @@ If you run an R with no module -- a future series, say -- BERT falls back to
 another module, which still loads and still provides references and the
 helpers; only drawing is lost, and the console says so at startup.
 
+## 2.4.3-r20
+
+### R objects were built without protecting them from the garbage collector
+
+**Take this one.** The fault it fixes can error at startup, and can crash
+Excel.
+
+The symptom was a message at startup, after the functions directory had
+finished loading:
+
+    Error: SET_VECTOR_ELT() can only be applied to a 'list', not a 'NULL'
+
+and, with it, no `EXCEL` object in R. That message is what a missing
+`PROTECT` looks like. R's garbage collector can run inside any allocating
+call and reclaims whatever it cannot reach, so an R object the controller
+has allocated but not yet attached to anything stays alive only by being on
+the protect stack. The structure describing Excel's object model -- the one
+that becomes `EXCEL` -- runs to thousands of objects and was built without
+protecting any of it. A collection landing in the middle of that freed a
+half-built container, and the next write into it failed.
+
+Being a question of timing, it hid for years and appeared when a heap grew:
+here, when a user's function files gained 4 MB. The same omission was in
+`SetNames`, in the named-list conversion, in the call path used for mapped
+functions and in the user-button callback -- paths used while you work, not
+only at startup -- so the consequences were not limited to one message.
+
+Everything built in those five places is now protected, and released once
+it is reachable.
+
+Checked under `gctorture`, which forces a collection at every allocation and
+so makes the fault deterministic rather than occasional: the r19 controller
+spent four minutes at full CPU and then died, taking Excel with it; this one
+runs the same gauntlet without trouble. At normal speed the object model
+arrives intact -- 284 members, `EXCEL$Application$get_Name()` answering
+"Microsoft Excel" -- where before it did not arrive at all.
+
 ## 2.4.3-r19
 
 Documentation only: nothing about how BERT behaves is different from r18.
