@@ -74,6 +74,50 @@ void ReleaseExternalPointer(SEXP external_pointer) {
 // that has to survive an allocation, and unprotect once it is reachable.
 // ---------------------------------------------------------------------------
 
+/**
+ * evaluates f(argument), where argument is a string.
+ *
+ * not simply R_tryEval(Rf_lang2(Rf_install(f), UTF8String(argument)), ...):
+ * the string is allocated first and is unprotected at the moment Rf_lang2
+ * allocates the call, so a collection there leaves the call holding a
+ * dangling pointer and R evaluates nonsense. The symptom is an error about
+ * a call nobody wrote, e.g. "Error in pairlist(do.call = do.call)".
+ *
+ * the string is built here rather than taken as a SEXP, so a caller cannot
+ * hand us something unprotected by accident.
+ */
+SEXP EvalCallWithString(const char *function, const std::string &argument, SEXP env, int *err, bool silent = false) {
+  SEXP string = PROTECT(UTF8String(argument));
+  SEXP call = PROTECT(Rf_lang2(Rf_install(function), string));
+  SEXP result = silent ? R_tryEvalSilent(call, env, err) : R_tryEval(call, env, err);
+  UNPROTECT(2);
+  return result;
+}
+
+/**
+ * evaluates do.call(function, arguments). `arguments` must already be
+ * protected by the caller -- it is the argument list it has just built.
+ */
+SEXP EvalDoCall(const std::string &function, SEXP arguments, SEXP env, int *err) {
+  SEXP name = PROTECT(UTF8String(function));
+  SEXP call = PROTECT(Rf_lang3(Rf_install("do.call"), name, arguments));
+  SEXP result = R_tryEval(call, env, err);
+  UNPROTECT(2);
+  return result;
+}
+
+/**
+ * assigns an S4 slot by name. the name string and R_do_slot_assign itself
+ * both allocate, so the value is protected across the call -- pass it
+ * straight from the call that creates it and nothing can collect it first.
+ */
+void SetSlot(SEXP object, const char *name, SEXP value) {
+  PROTECT(value);
+  SEXP name_sexp = PROTECT(Rf_mkString(name));
+  R_do_slot_assign(object, name_sexp, value);
+  UNPROTECT(2);
+}
+
 void SetNames(SEXP variable, const std::vector<std::string> &names) {
   int len = (int)names.size();
   SEXP names_sexp = PROTECT(Rf_allocVector(STRSXP, len));
@@ -111,15 +155,28 @@ SEXP VariableToSEXP(const BERTBuffers::Variable &var) {
     // this assumes we have the xlReference type, which is in our 
     // support module. it should fail if that's not loaded.
 
-    SEXP object = R_do_new_object(R_getClassDef("xlReference"));
+    // the object has to survive five slot assignments, each of which
+    // allocates, so it is protected for the duration. see the note above
+    // SetNames.
+
+    SEXP class_def = PROTECT(R_getClassDef("xlReference"));
+    SEXP object = R_do_new_object(class_def);
+
     if (object) {
-      R_do_slot_assign(object, Rf_mkString("R1"), Rf_ScalarInteger(var.ref().start_row()));
-      R_do_slot_assign(object, Rf_mkString("C1"), Rf_ScalarInteger(var.ref().start_column()));
-      R_do_slot_assign(object, Rf_mkString("R2"), Rf_ScalarInteger(var.ref().end_row()));
-      R_do_slot_assign(object, Rf_mkString("C2"), Rf_ScalarInteger(var.ref().end_column()));
+      PROTECT(object);
+      SetSlot(object, "R1", Rf_ScalarInteger(var.ref().start_row()));
+      SetSlot(object, "C1", Rf_ScalarInteger(var.ref().start_column()));
+      SetSlot(object, "R2", Rf_ScalarInteger(var.ref().end_row()));
+      SetSlot(object, "C2", Rf_ScalarInteger(var.ref().end_column()));
+
       uint64_t sheet_id = var.ref().sheet_id();
-      R_do_slot_assign(object, Rf_mkString("SheetID"), Rf_list2(ScalarInteger((INT32)(sheet_id >> 32)), ScalarInteger((INT32)(sheet_id & 0xffffffff))));
+      SEXP high = PROTECT(Rf_ScalarInteger((INT32)(sheet_id >> 32)));
+      SEXP low = PROTECT(Rf_ScalarInteger((INT32)(sheet_id & 0xffffffff)));
+      SetSlot(object, "SheetID", Rf_list2(high, low));
+      UNPROTECT(3); // high, low, object
     }
+
+    UNPROTECT(1); // class_def
 
     // FIXME: err?
 
@@ -351,10 +408,17 @@ SEXP VariableToSEXP(const BERTBuffers::Variable &var) {
 SEXP ResolveCacheReference(uint32_t reference) {
 
   int err = 0;
-  SEXP env = R_tryEvalSilent(Rf_lang2(Rf_install("get"), Rf_mkString("BERT")), R_GlobalEnv, &err);
+  SEXP env = EvalCallWithString("get", "BERT", R_GlobalEnv, &err, true);
 
   if (!err && Rf_isEnvironment(env)) {
-    SEXP object = R_tryEvalSilent(Rf_lang2(Rf_install(".get.cached.object"), Rf_ScalarInteger(reference)), env, &err);
+    // not EvalCallWithString: the argument is an integer, not a string.
+    // same hazard, handled the same way.
+
+    SEXP index = PROTECT(Rf_ScalarInteger(reference));
+    SEXP call = PROTECT(Rf_lang2(Rf_install(".get.cached.object"), index));
+    SEXP object = R_tryEvalSilent(call, env, &err);
+    UNPROTECT(2);
+
     if (!err) return object;
   }
 
@@ -380,9 +444,9 @@ SEXP RCallSEXP(const BERTBuffers::CompositeFunctionCall &fc, bool wait, int &err
       SET_VECTOR_ELT(sargs, i + 1, VariableToSEXP(fc.arguments(i)));
     }
 
-    SEXP env = R_tryEvalSilent(Rf_lang2(Rf_install("get"), Rf_mkString("BERT")), R_GlobalEnv, &err);
+    SEXP env = EvalCallWithString("get", "BERT", R_GlobalEnv, &err, true);
     if (!err && Rf_isEnvironment(env)) {
-      SEXP result = R_tryEval(Rf_lang3(Rf_install("do.call"), Rf_mkString(".call.mapped.function"), sargs), env, &err);
+      SEXP result = EvalDoCall(".call.mapped.function", sargs, env, &err);
       UNPROTECT(1);
       return result;
     }
@@ -434,12 +498,12 @@ SEXP RCallSEXP(const BERTBuffers::CompositeFunctionCall &fc, bool wait, int &err
 
     if (parts.size() > 1) {
       for (int i = 0; !err && i < parts.size() - 1; i++) {
-        SEXP s = R_tryEvalSilent(Rf_lang2(Rf_install("get"), UTF8String(parts[i])), env, &err);
+        SEXP s = EvalCallWithString("get", parts[i], env, &err, true);
         if (!err && Rf_isEnvironment(s)) env = s;
       }
     }
 
-    SEXP call_result = R_tryEval(Rf_lang3(Rf_install("do.call"), UTF8String(parts[parts.size() - 1]), sargs), env, &err);
+    SEXP call_result = EvalDoCall(parts[parts.size() - 1], sargs, env, &err);
     UNPROTECT(1);
     return call_result;
 
@@ -453,10 +517,10 @@ bool ReadSourceFile(const std::string &file, bool notify) {
     std::string message = "Loading script file: ";
     message.append(file);
     message.append("\n");
-    R_tryEval(Rf_lang2(Rf_install("cat"), UTF8String(message)), R_GlobalEnv, &err);
+    EvalCallWithString("cat", message, R_GlobalEnv, &err);
   }
   // the path stays in R's native encoding; see the encoding note at the top
-  R_tryEval(Rf_lang2(Rf_install("source"), Rf_mkString(file.c_str())), R_GlobalEnv, &err);
+  EvalCallWithString("source", file, R_GlobalEnv, &err);
 
   return !err;
 }
@@ -836,11 +900,20 @@ BERTBuffers::CallResponse& ListScriptFunctions(BERTBuffers::CallResponse &respon
 
       auto function_list = response.mutable_function_list();
 
-      // we have a kind of complex structure here, which could maybe be simplified 
+      // we have a kind of complex structure here, which could maybe be simplified
       // on the R side. it might actually be easier to translate to PBs...
+
+      // the result of an eval is not protected, and walking it allocates --
+      // every string it carries goes through Rf_translateCharUTF8. without
+      // this the list is collected part-way through being read, and R walks
+      // freed memory. see the note above SetNames.
+
+      PROTECT(result);
 
       BERTBuffers::Variable var;
       SEXPToVariable(&var, result);
+
+      UNPROTECT(1); // result: everything we need is in var now
 
       // ok so var should now have a list, should be easier to walk
 
@@ -926,9 +999,9 @@ BERTBuffers::CallResponse& ExecUserCommand(BERTBuffers::CallResponse &response, 
   SEXP arguments = PROTECT(Rf_allocVector(VECSXP, 1));
   SET_VECTOR_ELT(arguments, 0, Rf_ScalarInteger(id));
 
-  SEXP env = R_tryEvalSilent(Rf_lang2(Rf_install("get"), Rf_mkString("BERT")), R_GlobalEnv, &err);
+  SEXP env = EvalCallWithString("get", "BERT", R_GlobalEnv, &err, true);
   if (!err && Rf_isEnvironment(env)) {
-    R_tryEval(Rf_lang3(Rf_install("do.call"), Rf_mkString("ExecUserButton"), arguments), env, &err);
+    EvalDoCall("ExecUserButton", arguments, env, &err);
   }
 
   UNPROTECT(1);
@@ -989,7 +1062,16 @@ BERTBuffers::CallResponse& RExec(BERTBuffers::CallResponse &rsp, const BERTBuffe
       result = R_tryEval(cmd, R_GlobalEnv, &err);
     }
     if (err) rsp.set_err("R error");
-    else if (call.wait()) SEXPToVariable(rsp.mutable_result(), result);
+    else if (call.wait()) {
+
+      // as in ListScriptFunctions: the eval result is unprotected, and
+      // converting it allocates, so protect it across the conversion
+
+      PROTECT(result);
+      SEXPToVariable(rsp.mutable_result(), result);
+      UNPROTECT(1);
+
+    }
   }
 
   UNPROTECT(2);
