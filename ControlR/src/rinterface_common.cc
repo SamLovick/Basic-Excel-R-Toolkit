@@ -59,13 +59,29 @@ void ReleaseExternalPointer(SEXP external_pointer) {
   RCallback(Rf_mkString("release-pointer"), external_pointer);
 }
 
+// ---------------------------------------------------------------------------
+// a note on PROTECT, because the bugs it prevents are invisible until they
+// are not. R's garbage collector can run inside any allocating call --
+// Rf_allocVector, Rf_mkChar, UTF8String, anything that makes an R object --
+// and it collects anything it cannot reach. A vector we have allocated but
+// not yet attached to something reachable is only kept alive by being on the
+// protect stack. Hold one across another allocation without protecting it
+// and it may be collected underneath us; the symptom is a later operation on
+// that vector failing with a type that makes no sense, classically
+// "SET_VECTOR_ELT() can only be applied to a 'list', not a 'NULL'".
+//
+// It is timing-dependent, so it hides until the heap grows. Protect anything
+// that has to survive an allocation, and unprotect once it is reachable.
+// ---------------------------------------------------------------------------
+
 void SetNames(SEXP variable, const std::vector<std::string> &names) {
   int len = (int)names.size();
-  SEXP names_sexp = Rf_allocVector(STRSXP, len);
+  SEXP names_sexp = PROTECT(Rf_allocVector(STRSXP, len));
   for (int i = 0; i < len; i++) {
-    SET_STRING_ELT(names_sexp, i, UTF8Char(names[i]));
+    SET_STRING_ELT(names_sexp, i, UTF8Char(names[i])); // allocates
   }
   Rf_setAttrib(variable, R_NamesSymbol, names_sexp);
+  UNPROTECT(1);
 }
 
 SEXP VariableToSEXP(const BERTBuffers::Variable &var) {
@@ -206,11 +222,12 @@ SEXP VariableToSEXP(const BERTBuffers::Variable &var) {
     }
 
     if (has_names) {
-      SEXP names = Rf_allocVector(VECSXP, count);
+      SEXP names = PROTECT(Rf_allocVector(VECSXP, count));
       for (int i = 0; i < count; i++) {
         if (arr.data(i).name().length()) SET_VECTOR_ELT(names, i, UTF8String(arr.data(i).name()));
       }
       Rf_setAttrib(list, R_NamesSymbol, names);
+      UNPROTECT(1);
     }
 
     UNPROTECT(1);
@@ -226,10 +243,15 @@ SEXP VariableToSEXP(const BERTBuffers::Variable &var) {
     const auto &com_pointer = var.com_pointer();
     std::cout << "installing external pointer: " << com_pointer.interface_name() << " @ " << std::hex << com_pointer.pointer() << std::endl;
 
-    SEXP external_pointer = R_MakeExternalPtr((void*)(var.com_pointer().pointer()), install("COM dispatch pointer"), R_NilValue);
+    // everything built here has to survive the allocations that follow it:
+    // this descriptor is the whole Excel object model, thousands of objects,
+    // so a collection somewhere in the middle is a near certainty once the
+    // heap is busy. see the note above SetNames.
+
+    SEXP external_pointer = PROTECT(R_MakeExternalPtr((void*)(var.com_pointer().pointer()), install("COM dispatch pointer"), R_NilValue));
     R_RegisterCFinalizerEx(external_pointer, (R_CFinalizer_t)ReleaseExternalPointer, TRUE);
 
-    SEXP descriptor = Rf_allocVector(VECSXP, 4);
+    SEXP descriptor = PROTECT(Rf_allocVector(VECSXP, 4));
     SET_VECTOR_ELT(descriptor, 0, UTF8String(com_pointer.interface_name()));
     SET_VECTOR_ELT(descriptor, 1, external_pointer);
 
@@ -237,7 +259,7 @@ SEXP VariableToSEXP(const BERTBuffers::Variable &var) {
     // where two accessors have the same name. 
 
     int len = com_pointer.functions_size();
-    SEXP functions_list = Rf_allocVector(VECSXP, len);
+    SEXP functions_list = PROTECT(Rf_allocVector(VECSXP, len));
     std::vector< std::string > function_names;
     for (int i = 0; i < len; i++) {
 
@@ -261,13 +283,13 @@ SEXP VariableToSEXP(const BERTBuffers::Variable &var) {
 
       // for now, arguments are just names
       int arguments_len = com_function.arguments_size();
-      SEXP r_arguments_list = Rf_allocVector(STRSXP, arguments_len);
+      SEXP r_arguments_list = PROTECT(Rf_allocVector(STRSXP, arguments_len));
       for (int j = 0; j < arguments_len; j++) {
         SET_STRING_ELT(r_arguments_list, j, UTF8Char(com_function.arguments(j).name()));
       }
 
       // function has name, index, type and list of arguments
-      SEXP r_function_descriptor = Rf_allocVector(VECSXP, 4);
+      SEXP r_function_descriptor = PROTECT(Rf_allocVector(VECSXP, 4));
       SET_VECTOR_ELT(r_function_descriptor, 0, UTF8String(com_function.function().name()));
       SET_VECTOR_ELT(r_function_descriptor, 1, Rf_ScalarInteger(com_function.function().index()));
       SET_VECTOR_ELT(r_function_descriptor, 2, UTF8String(call_type));
@@ -275,20 +297,24 @@ SEXP VariableToSEXP(const BERTBuffers::Variable &var) {
       SetNames(r_function_descriptor, {"name", "index", "call.type", "arguments"});
 
       SET_VECTOR_ELT(functions_list, i, r_function_descriptor);
+
+      // reachable from functions_list now, which is itself protected
+      UNPROTECT(2);
     }
     SetNames(functions_list, function_names);
     SET_VECTOR_ELT(descriptor, 2, functions_list);
+    UNPROTECT(1); // functions_list, now reachable from descriptor
     
     // enums are named, values are lists of (named) ints
     len = com_pointer.enums_size();
-    SEXP enums_list = Rf_allocVector(VECSXP, len);
+    SEXP enums_list = PROTECT(Rf_allocVector(VECSXP, len));
     std::vector< std::string > enum_names;
     for (int i = 0; i < len; i++) {
       auto com_enum = com_pointer.enums(i);
       enum_names.push_back(com_enum.name());
       int enums_len = com_enum.values_size();
       std::vector < std::string > enum_value_names;
-      SEXP r_enum_descriptor = Rf_allocVector(INTSXP, enums_len);
+      SEXP r_enum_descriptor = PROTECT(Rf_allocVector(INTSXP, enums_len));
       for (int j = 0; j < enums_len; j++) {
         const auto &value_ref = com_enum.values(j);
         INTEGER(r_enum_descriptor)[j] = value_ref.value();
@@ -296,12 +322,15 @@ SEXP VariableToSEXP(const BERTBuffers::Variable &var) {
       }
       SetNames(r_enum_descriptor, enum_value_names);
       SET_VECTOR_ELT(enums_list, i, r_enum_descriptor); //  Rf_mkString(com_enum.name().c_str()));
+      UNPROTECT(1); // reachable from enums_list
     }
     SetNames(enums_list, enum_names);
     SET_VECTOR_ELT(descriptor, 3, enums_list);
+    UNPROTECT(1); // enums_list, now reachable from descriptor
 
     SetNames(descriptor, { "interface", "pointer", "functions", "enums" });
 
+    UNPROTECT(2); // descriptor, external_pointer
     return descriptor;
   }
   break;
@@ -344,7 +373,7 @@ SEXP RCallSEXP(const BERTBuffers::CompositeFunctionCall &fc, bool wait, int &err
 
     // this is a mapped function, use special calling syntax...
 
-    SEXP sargs = Rf_allocVector(VECSXP, len+1);
+    SEXP sargs = PROTECT(Rf_allocVector(VECSXP, len+1));
     SET_VECTOR_ELT(sargs, 0, UTF8String(fc.function()));
 
     for (int i = 0; i < len; i++) {
@@ -353,9 +382,12 @@ SEXP RCallSEXP(const BERTBuffers::CompositeFunctionCall &fc, bool wait, int &err
 
     SEXP env = R_tryEvalSilent(Rf_lang2(Rf_install("get"), Rf_mkString("BERT")), R_GlobalEnv, &err);
     if (!err && Rf_isEnvironment(env)) {
-      return R_tryEval(Rf_lang3(Rf_install("do.call"), Rf_mkString(".call.mapped.function"), sargs), env, &err);
+      SEXP result = R_tryEval(Rf_lang3(Rf_install("do.call"), Rf_mkString(".call.mapped.function"), sargs), env, &err);
+      UNPROTECT(1);
+      return result;
     }
 
+    UNPROTECT(1);
     return R_NilValue;
 
   }
@@ -891,7 +923,7 @@ BERTBuffers::CallResponse& ExecUserCommand(BERTBuffers::CallResponse &response, 
   uint32_t id = call.user_command();
   int err = 0;
 
-  SEXP arguments = Rf_allocVector(VECSXP, 1);
+  SEXP arguments = PROTECT(Rf_allocVector(VECSXP, 1));
   SET_VECTOR_ELT(arguments, 0, Rf_ScalarInteger(id));
 
   SEXP env = R_tryEvalSilent(Rf_lang2(Rf_install("get"), Rf_mkString("BERT")), R_GlobalEnv, &err);
@@ -899,6 +931,7 @@ BERTBuffers::CallResponse& ExecUserCommand(BERTBuffers::CallResponse &response, 
     R_tryEval(Rf_lang3(Rf_install("do.call"), Rf_mkString("ExecUserButton"), arguments), env, &err);
   }
 
+  UNPROTECT(1);
   return response;
 }
 
